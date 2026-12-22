@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Simulating the universe</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05040a; color: #eceaf4; font: 15px/1.4 system-ui, sans-serif; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  #bar { position: fixed; left: 16px; right: 16px; bottom: 16px; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; max-width: 860px; margin: auto; }
+  button { background: #1b1828; color: inherit; border: 1px solid #3d3854; border-radius: 6px; padding: 8px 14px; font: inherit; cursor: pointer; }
+  button[aria-pressed=true] { background: #f08a3c; border-color: #f08a3c; color: #160b02; }
+  button:focus-visible, input:focus-visible { outline: 2px solid #ffd08a; outline-offset: 2px; }
+  input { flex: 1 1 180px; accent-color: #f08a3c; }
+  #when { font-variant-numeric: tabular-nums; min-width: 11em; }
+</style>
+<canvas id="view" aria-label="Rotatable 3D view of the simulated particles"></canvas>
+<div id="bar">
+  <button id="play">Pause</button>
+  <input id="time" type="range" min="0" max="1" step="0.001" value="0" aria-label="Cosmic time">
+  <span id="when"></span>
+  <button data-run="fixed" aria-pressed="true">Fixed code</button>
+  <button data-run="original" aria-pressed="false">2015 code</button>
+</div>
+<script>
+const DATA = /*DATA*/null;
+const canvas = document.getElementById("view");
+const gl = canvas.getContext("webgl", { antialias: false });
+const shader = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+const prog = gl.createProgram();
+gl.attachShader(prog, shader(gl.VERTEX_SHADER, `
+  attribute vec4 p0, p1;
+  uniform float t, aspect, zoom, size;
+  uniform mat3 rot;
+  varying float heat;
+  void main() {
+    vec3 step = mod(p1.xyz - p0.xyz + 0.5, 1.0) - 0.5;
+    vec3 v = rot * (mod(p0.xyz + t * step, 1.0) - 0.5);
+    float depth = zoom - v.z;
+    gl_Position = vec4(v.x * 2.2 / aspect, v.y * 2.2, 0.0, depth);
+    gl_PointSize = max(1.0, size / depth);
+    heat = mix(p0.w, p1.w, t);
+  }`));
+gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, `
+  precision mediump float;
+  varying float heat;
+  void main() {
+    float r = length(gl_PointCoord - 0.5) * 2.0;
+    if (r > 1.0) discard;
+    vec3 c = mix(vec3(0.30, 0.16, 0.62), vec3(0.95, 0.35, 0.25), smoothstep(0.1, 0.5, heat));
+    c = mix(c, vec3(1.0, 0.86, 0.55), smoothstep(0.5, 0.95, heat));
+    gl_FragColor = vec4(c * (1.0 - r) * (0.35 + 0.65 * heat), 1.0);
+  }`));
+gl.linkProgram(prog); gl.useProgram(prog);
+gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+const U = Object.fromEntries(["t", "aspect", "zoom", "size", "rot"].map(n => [n, gl.getUniformLocation(prog, n)]));
+const attr = ["p0", "p1"].map(n => gl.getAttribLocation(prog, n));
+attr.forEach(a => gl.enableVertexAttribArray(a));
+for (const run of Object.values(DATA)) {
+  const bytes = Uint8Array.from(atob(run.x), c => c.charCodeAt(0));
+  run.buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, run.buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, bytes, gl.STATIC_DRAW);
+  run.x = null;
+}
+let current = "fixed", playing = true, clock = 0, yaw = 0.6, pitch = 0.4, zoom = 1.9, last = 0, drag = null;
+const slider = document.getElementById("time"), play = document.getElementById("play"), when = document.getElementById("when");
+const aStart = DATA.fixed.a[0];
+function draw(now) {
+  const dt = Math.min(now - last, 100) / 1000; last = now;
+  if (playing) { clock = Math.min(1.25, clock + dt / 14); if (clock >= 1.25) clock = 0; slider.value = Math.min(clock, 1); }
+  if (!drag) yaw += dt * 0.08;
+  const s = Math.min(clock, 1), a = Math.pow(Math.sqrt(aStart) + s * (1 - Math.sqrt(aStart)), 2);
+  when.textContent = `a = ${a.toFixed(2)}, z = ${(1 / a - 1).toFixed(1)}`;
+  const run = DATA[current], n = run.a.length;
+  let i = 0; while (i < n - 2 && run.a[i + 1] < a) i++;
+  const t = Math.max(0, Math.min(1, (a - run.a[i]) / (run.a[i + 1] - run.a[i])));
+  const ratio = Math.min(devicePixelRatio, 2), w = innerWidth * ratio | 0, h = innerHeight * ratio | 0;
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  gl.viewport(0, 0, w, h); gl.clearColor(0.02, 0.016, 0.04, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.bindBuffer(gl.ARRAY_BUFFER, run.buffer);
+  attr.forEach((loc, j) => gl.vertexAttribPointer(loc, 4, gl.UNSIGNED_SHORT, true, 8, (i + j) * run.count * 8));
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  gl.uniformMatrix3fv(U.rot, false, [cy, sp * sy, -cp * sy, 0, cp, sp, sy, -sp * cy, cp * cy]);
+  const aspect = w / h;
+  gl.uniform1f(U.t, t); gl.uniform1f(U.aspect, aspect); gl.uniform1f(U.size, h / 130);
+  gl.uniform1f(U.zoom, zoom * Math.max(1, 1 / aspect));
+  gl.drawArrays(gl.POINTS, 0, run.count);
+  requestAnimationFrame(draw);
+}
+const setPlaying = on => { playing = on; play.textContent = on ? "Pause" : "Play"; };
+play.onclick = () => setPlaying(!playing);
+slider.oninput = () => { setPlaying(false); clock = +slider.value; };
+document.querySelectorAll("[data-run]").forEach(b => b.onclick = () => {
+  current = b.dataset.run;
+  document.querySelectorAll("[data-run]").forEach(o => o.setAttribute("aria-pressed", o === b));
+});
+canvas.onpointerdown = e => { drag = [e.clientX, e.clientY]; canvas.setPointerCapture(e.pointerId); };
+canvas.onpointermove = e => {
+  if (!drag) return;
+  yaw += (e.clientX - drag[0]) * 0.006;
+  pitch = Math.max(-1.5, Math.min(1.5, pitch + (e.clientY - drag[1]) * 0.006));
+  drag = [e.clientX, e.clientY];
+};
+canvas.onpointerup = canvas.onpointercancel = () => { drag = null; };
+canvas.addEventListener("wheel", e => { e.preventDefault(); zoom = Math.max(0.5, Math.min(5, zoom * Math.exp(e.deltaY * 0.001))); }, { passive: false });
+requestAnimationFrame(draw);
+</script>
+</html>
